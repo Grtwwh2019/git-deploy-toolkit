@@ -5,6 +5,8 @@ export LC_ALL=C
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+source "$HERE/file-attributes.sh"
+
 valid_relative() {
     local rel=$1
     [[ -n $rel && $rel != /* && $rel != *\\* && $rel != *:* && ! $rel =~ [[:cntrl:]] ]] || return 1
@@ -83,11 +85,11 @@ lock_target() {
 }
 
 atomic_copy() {
-    local src=$1 dest=$2 mode=$3 parent=${2%/*}
+    local src=$1 dest=$2 mode=$3 owner=${4:--} parent=${2%/*}
     mkdir -p -- "$parent"
     TEMP_FILE=$(mktemp "$parent/.git-deploy.XXXXXX")
     cp -- "$src" "$TEMP_FILE"
-    chmod "$mode" "$TEMP_FILE"
+    set_attributes "$TEMP_FILE" "$mode" "$owner"
     mv -f -- "$TEMP_FILE" "$dest"
     TEMP_FILE=''
 }
@@ -101,7 +103,7 @@ atomic_text() {
 }
 
 preflight_deploy() {
-    local i path src parent
+    local i path src parent mode
     read_state
     [[ -z $CURRENT || $CURRENT == "$BASE" ]] || fail "Deployed version $CURRENT does not match base $BASE"
     [[ ! -e $BACKUP && ! -L $BACKUP ]] || fail 'Backup already exists; use a fresh release extraction'
@@ -114,39 +116,67 @@ preflight_deploy() {
             [[ ! -e $parent || -d $parent ]] || fail "Non-directory parent: $parent"
             parent=${parent%/*}
         done
+        BEFORE_MODE[i]=-; BEFORE_OWNER[i]=-; AFTER_MODE[i]=-; AFTER_OWNER[i]=-
         if [[ ${OLD_HASH[i]} == - ]]; then
             [[ ! -e $path ]] || fail "New file would overwrite local data: $path"
         else
             [[ -f $path && $(hash_file "$path") == "${OLD_HASH[i]}" ]] || fail "Old content differs: $path"
+            BEFORE_MODE[i]=$(file_mode "$path")
+            BEFORE_OWNER[i]=$(file_owner "$path")
         fi
         if [[ ${NEW_HASH[i]} != - ]]; then
             src=$(safe_path "$HERE/files" "${PATHS[i]}")
             [[ -f $src && $(hash_file "$src") == "${NEW_HASH[i]}" ]] || fail "Payload checksum mismatch: $src"
+            mode=${NEW_MODE[i]#100}
+            if [[ ${OPS[i]} == M && ${OLD_MODE[i]} == "${NEW_MODE[i]}" ]]; then
+                mode=${BEFORE_MODE[i]}
+            fi
+            choose_attributes "$mode" "${BEFORE_OWNER[i]}"
+            AFTER_MODE[i]=$CHOSEN_MODE
+            AFTER_OWNER[i]=$CHOSEN_OWNER
         fi
     done
 }
 
 run_deploy() {
-    local i path saved mode
+    local i path saved owner
     preflight_deploy
     printf 'Base: %s\nTarget: %s\nRoot: %s\n' "$BASE" "$DEST" "$TARGET"
     [[ -n $CURRENT ]] || printf 'First deployment: assuming the server matches base; all affected old files were checked.\n'
-    for ((i=0; i<COUNT; i++)); do printf '%s %s\n' "${OPS[i]}" "${PATHS[i]}"; done
+    for ((i=0; i<COUNT; i++)); do
+        if [[ ${OPS[i]} == D ]]; then
+            printf 'D %s\n' "${PATHS[i]}"
+        else
+            owner=${AFTER_OWNER[i]}
+            [[ $owner != - ]] || owner='deployment user / inherited group'
+            printf '%s %s [chmod %04o, owner %s]\n' "${OPS[i]}" "${PATHS[i]}" "$((8#${AFTER_MODE[i]}))" "$owner"
+        fi
+    done
     if (( DRY )); then printf 'DRY RUN ONLY; no files, state or backups changed.\n'; return; fi
     lock_target
     preflight_deploy
-    mkdir -- "$BACKUP"
-    mkdir -- "$BACKUP/files" "$BACKUP/touched"
+    # Verify both the new attributes and the ability to restore the old ones before replacing files.
+    for ((i=0; i<COUNT; i++)); do
+        path=$(safe_path "$TARGET" "${PATHS[i]}")
+        if [[ ${BEFORE_MODE[i]} != - ]]; then probe_attributes "$path" "${BEFORE_MODE[i]}" "${BEFORE_OWNER[i]}"; fi
+        if [[ ${AFTER_MODE[i]} != - ]]; then probe_attributes "$path" "${AFTER_MODE[i]}" "${AFTER_OWNER[i]}"; fi
+    done
+    (umask 077; mkdir -- "$BACKUP")
+    mkdir -- "$BACKUP/files" "$BACKUP/touched" "$BACKUP/attributes"
     printf '%s\n' "$TARGET" > "$BACKUP/target.path"
     hash_file "$HERE/manifest.tsv" > "$BACKUP/manifest.sha256"
     if [[ -f $STATE/current_commit.txt ]]; then cp -p -- "$STATE/current_commit.txt" "$BACKUP/state.before"; fi
     # Complete every backup before changing any application file.
     for ((i=0; i<COUNT; i++)); do
+        printf '%s %s %s %s\n' "${BEFORE_MODE[i]}" "${BEFORE_OWNER[i]}" \
+            "${AFTER_MODE[i]}" "${AFTER_OWNER[i]}" > "$BACKUP/attributes/$i"
         if [[ ${OLD_HASH[i]} != - ]]; then
             path=$(safe_path "$TARGET" "${PATHS[i]}")
             saved=$(safe_path "$BACKUP/files" "${PATHS[i]}")
             mkdir -p -- "${saved%/*}"
-            cp -p -- "$path" "$saved"
+            [[ $(file_mode "$path") == "${BEFORE_MODE[i]}" && $(file_owner "$path") == "${BEFORE_OWNER[i]}" ]] ||
+                fail "File permissions or ownership changed during backup: $path"
+            cp -- "$path" "$saved"
             [[ $(hash_file "$saved") == "${OLD_HASH[i]}" ]] || fail "Backup checksum mismatch: $saved"
         fi
     done
@@ -159,11 +189,7 @@ run_deploy() {
         if [[ ${OPS[i]} == D ]]; then
             rm -- "$path"
         else
-            mode=${NEW_MODE[i]#100}
-            if [[ ${OPS[i]} == M && ${OLD_MODE[i]} == "${NEW_MODE[i]}" ]]; then
-                mode=$(file_mode "$BACKUP/files/${PATHS[i]}")
-            fi
-            atomic_copy "$HERE/files/${PATHS[i]}" "$path" "$mode"
+            atomic_copy "$HERE/files/${PATHS[i]}" "$path" "${AFTER_MODE[i]}" "${AFTER_OWNER[i]}"
         fi
     done
     atomic_text "$STATE/current_commit.txt" "$DEST"
@@ -172,8 +198,14 @@ run_deploy() {
     printf 'DEPLOYMENT COMPLETE: %s\nBackup: %s\n' "$DEST" "$BACKUP"
 }
 
+matches_attributes() {
+    local path=$1 mode=$2 owner=$3
+    [[ $mode == - || $(file_mode "$path") == "$mode" ]] &&
+        [[ $owner == - || $(file_owner "$path") == "$owner" ]]
+}
+
 preflight_rollback() {
-    local i path saved actual expected_target fingerprint
+    local i path saved actual expected_target fingerprint prev_mode prev_owner next_mode next_owner extra old_matches new_matches
     read_state
     [[ -d $BACKUP && ! -L $BACKUP && -d $BACKUP/touched && ! -L $BACKUP/touched ]] || fail 'No valid backup found'
     for path in target.path manifest.sha256 status; do
@@ -191,6 +223,7 @@ preflight_rollback() {
         [[ -f $BACKUP/state.before && ! -L $BACKUP/state.before && $(< "$BACKUP/state.before") == "$BASE" ]] || fail 'Invalid original deployment version'
     fi
     [[ ! -e $STATE/lock && ! -L $STATE/lock || $LOCKED == 1 ]] || fail 'Another operation or stale lock exists'
+    [[ ! -L $BACKUP/attributes ]] || fail 'Invalid backup permissions directory'
     for ((i=0; i<COUNT; i++)); do
         [[ ! -L $BACKUP/touched/$i ]] || fail 'Symlink in rollback journal'
         [[ -f $BACKUP/touched/$i ]] || continue
@@ -198,14 +231,29 @@ preflight_rollback() {
         [[ ! -e $path || -f $path ]] || fail "Non-file at rollback path: $path"
         actual=-
         if [[ -f $path ]]; then actual=$(hash_file "$path"); fi
-        if [[ $STATUS == deployed ]]; then
-            [[ $actual == "${NEW_HASH[i]}" ]] || fail "Deployed file changed: $path"
-        else
-            [[ $actual == "${NEW_HASH[i]}" || $actual == "${OLD_HASH[i]}" ]] || fail "Unexpected content during recovery: $path"
+        prev_mode=-; prev_owner=-; next_mode=-; next_owner=-
+        if [[ -e $BACKUP/attributes ]]; then
+            [[ -d $BACKUP/attributes && -f $BACKUP/attributes/$i && ! -L $BACKUP/attributes/$i ]] ||
+                fail 'Missing backup file attributes'
+            read -r prev_mode prev_owner next_mode next_owner extra < "$BACKUP/attributes/$i" || fail 'Invalid backup file attributes'
+            [[ $prev_mode =~ ^(-|[0-7]{1,4})$ && $next_mode =~ ^(-|[0-7]{1,4})$ &&
+               $prev_owner =~ ^(-|[0-9]+:[0-9]+)$ && $next_owner =~ ^(-|[0-9]+:[0-9]+)$ && -z $extra ]] ||
+                fail 'Invalid backup file attributes'
         fi
+        old_matches=0; new_matches=0
+        if [[ $actual == "${OLD_HASH[i]}" ]] && matches_attributes "$path" "$prev_mode" "$prev_owner"; then old_matches=1; fi
+        if [[ $actual == "${NEW_HASH[i]}" ]] && matches_attributes "$path" "$next_mode" "$next_owner"; then new_matches=1; fi
+        if [[ $STATUS == deployed ]]; then
+            (( new_matches )) || fail "Deployed file changed: $path"
+        else
+            (( new_matches || old_matches )) || fail "Unexpected content or attributes during recovery: $path"
+        fi
+        BEFORE_MODE[i]=$prev_mode; BEFORE_OWNER[i]=$prev_owner
         if [[ ${OLD_HASH[i]} != - ]]; then
             saved=$(safe_path "$BACKUP/files" "${PATHS[i]}")
             [[ -f $saved && $(hash_file "$saved") == "${OLD_HASH[i]}" ]] || fail "Missing/corrupt backup: $saved"
+            # v2 backup directories did not have explicit owner or group records.
+            if [[ $prev_mode == - ]]; then BEFORE_MODE[i]=$(file_mode "$saved"); fi
         fi
     done
 }
@@ -220,6 +268,11 @@ run_rollback() {
     if (( DRY )); then printf 'DRY RUN ONLY; no files, state or backups changed.\n'; return; fi
     lock_target
     preflight_rollback
+    for ((i=0; i<COUNT; i++)); do
+        [[ -f $BACKUP/touched/$i && ${OLD_HASH[i]} != - ]] || continue
+        path=$(safe_path "$TARGET" "${PATHS[i]}")
+        probe_attributes "$path" "${BEFORE_MODE[i]}" "${BEFORE_OWNER[i]}"
+    done
     atomic_text "$BACKUP/status" rolling_back
     STARTED=1
     for ((i=COUNT-1; i>=0; i--)); do
@@ -229,7 +282,7 @@ run_rollback() {
             if [[ -e $path ]]; then rm -- "$path"; fi
         else
             saved=$(safe_path "$BACKUP/files" "${PATHS[i]}")
-            atomic_copy "$saved" "$path" "$(file_mode "$saved")"
+            atomic_copy "$saved" "$path" "${BEFORE_MODE[i]}" "${BEFORE_OWNER[i]}"
         fi
         rm -- "$BACKUP/touched/$i"
     done
@@ -246,10 +299,22 @@ run_rollback() {
 main() {
     local action=$1 root
     shift
-    [[ $# == 1 || $# == 2 && $2 == --dry-run ]] || fail "Usage: bash $action.sh /absolute/target/root [--dry-run]"
+    [[ $# -ge 1 ]] || fail "Usage: bash $action.sh /absolute/target/root [--dry-run]"
     root=$1
+    shift
     [[ $root == /* && $root != / && ! $root =~ [[:cntrl:]] ]] || fail 'Use an absolute deployment directory other than /'
-    DRY=0; [[ $# == 1 ]] || DRY=1
+    DRY=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) DRY=1; shift ;;
+            --owner|--file-mode|--executable-mode)
+                [[ $action == deploy && $# -ge 2 ]] || fail "Missing value or invalid option for $action: $1"
+                read_attribute_option "$1" "$2"
+                shift 2
+                ;;
+            *) fail "Unknown option: $1" ;;
+        esac
+    done
     require_environment || fail 'Required commands are unavailable; no deployment files were changed'
     # Check root components before canonicalizing, so symlink traversal cannot be hidden.
     root=${root%/}

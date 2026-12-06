@@ -6,7 +6,7 @@ require_environment() {
         return 1
     fi
     local cmd missing=0
-    for cmd in cp mv rm mkdir rmdir chmod mktemp stat; do
+    for cmd in cp mv rm mkdir rmdir chmod chown mktemp stat; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             printf 'MISSING: %s\n' "$cmd" >&2
             missing=1
@@ -43,9 +43,9 @@ hash_file() {
 
 file_mode() {
     local result
-    if result=$(stat -c '%a' -- "$1" 2>/dev/null) && [[ $result =~ ^[0-7]{3,4}$ ]]; then
+    if result=$(stat -c '%a' -- "$1" 2>/dev/null) && [[ $result =~ ^[0-7]{1,4}$ ]]; then
         printf '%s\n' "$result"
-    elif result=$(stat -f '%Lp' -- "$1" 2>/dev/null) && [[ $result =~ ^[0-7]{3,4}$ ]]; then
+    elif result=$(stat -f '%Lp' -- "$1" 2>/dev/null) && [[ $result =~ ^[0-7]{1,4}$ ]]; then
         printf '%s\n' "$result"
     else
         printf 'ERROR: stat cannot read file permissions: %s\n' "$1" >&2

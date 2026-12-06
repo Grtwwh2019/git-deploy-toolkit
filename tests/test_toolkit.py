@@ -93,7 +93,7 @@ class Fixture(unittest.TestCase):
     def minimal_env(self, hasher='shasum'):
         bindir = self.root / ('bin-' + hasher)
         bindir.mkdir(exist_ok=True)
-        for name in ('cp', 'mv', 'rm', 'mkdir', 'rmdir', 'chmod', 'mktemp', 'stat', hasher):
+        for name in ('cp', 'mv', 'rm', 'mkdir', 'rmdir', 'chmod', 'chown', 'mktemp', 'stat', hasher):
             if not (bindir / name).exists():
                 if name == 'shasum' and sys.platform == 'darwin':
                     # Apple's Perl launcher depends on the script's original path.
@@ -136,6 +136,46 @@ class ShellDeploymentTests(Fixture):
         self.assertEqual(self.before, snapshot(self.target))
         self.assertFalse((self.target / '.deployment-state/lock').exists())
         self.deploy(success=False)
+
+    def test_configured_attributes_and_rollback(self):
+        path = self.target / 'modify.txt'
+        initial_owner = (path.stat().st_uid, path.stat().st_gid)
+        group = initial_owner[1]
+        # Exercise an actual group change when the test account has a suitable secondary group.
+        probe = self.root / 'group-probe'
+        probe.touch()
+        for candidate in set(os.getgroups()) - {group}:
+            try:
+                os.chown(probe, -1, candidate)
+            except PermissionError:
+                continue
+            group = candidate
+            break
+        opts = ('--owner', f'{initial_owner[0]}:{group}', '--file-mode', '0600', '--executable-mode', '0751')
+        self.assertIn('chmod 0751', self.deploy('--dry-run', *opts))
+        self.assertEqual(self.before, snapshot(self.target))
+        self.deploy(*opts)
+        for rel, mode in (('modify.txt', 0o751), ('mode.sh', 0o751), ('new name.txt', 0o600)):
+            st = (self.target / rel).stat()
+            self.assertEqual(mode, stat.S_IMODE(st.st_mode))
+            self.assertEqual((initial_owner[0], group), (st.st_uid, st.st_gid))
+        path.chmod(0o700)
+        self.assertIn('Deployed file changed', self.rollback('--dry-run', success=False))
+        path.chmod(0o751)
+        self.rollback()
+        self.assertEqual(self.before, snapshot(self.target))
+        self.assertEqual(initial_owner, (path.stat().st_uid, path.stat().st_gid))
+
+    def test_chown_failure_stops_before_any_application_write(self):
+        env, bindir = self.minimal_env()
+        chown = bindir / 'chown'
+        chown.unlink()
+        chown.write_text('#!/bin/bash\nexit 1\n')
+        chown.chmod(0o755)
+        output = self.deploy('--owner', f'{os.getuid() + 1}:{os.getgid()}', success=False, env=env)
+        self.assertIn('Cannot set owner/group', output)
+        self.assertEqual(self.before, snapshot(self.target))
+        self.assertFalse((self.release / 'backup').exists())
 
     def test_openssl_checksum_fallback(self):
         env, _ = self.minimal_env('openssl')

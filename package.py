@@ -8,7 +8,7 @@ import subprocess
 import sys
 import zipfile
 
-RUNTIME = ('deploy.sh', 'rollback.sh', 'deploy_common.sh', 'check-env.sh')
+RUNTIME = ('deploy.sh', 'rollback.sh', 'deploy_common.sh', 'check-env.sh', 'file-attributes.sh')
 
 
 def git(*args):
@@ -122,6 +122,8 @@ def main():
                              'bash deploy.sh /srv/my-app\n'
                              'bash rollback.sh /srv/my-app --dry-run\n'
                              'bash rollback.sh /srv/my-app\n\n'
+                             'Optional deployment settings: --owner USER:GROUP --file-mode 0640 --executable-mode 0750.\n'
+                             'Use the same options for deployment dry run and apply.\n\n'
                              'Stop jobs that may modify affected files. Keep this directory and backup/.\n'
                              'First run assumes production matches Base; all affected old bytes are checked.\n'
                              'Only declared deletions are applied. No Python or Git is needed on Linux.\n')
