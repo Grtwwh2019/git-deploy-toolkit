@@ -4,22 +4,15 @@
 
 ## 1. 首次配置
 
-Windows 需要 Git for Windows（安装时包含 Git Credential Manager）、Windows OpenSSH Client、PowerShell 5.1+ 和 Python 3.9+（命令名为 `python`）。用自己的 Windows 账号打开 PowerShell。确认已连公司网络或 VPN，并拥有 GitLab 项目访问及 `main` 推送权限，以及 Linux ETL Git 仓库读取权限。
+Windows 需要 Git for Windows（含 Git Credential Manager）、Git 可用的 SSH 客户端、PowerShell 5.1+ 和 Python 3.9+（命令名为 `python`）。用自己的 Windows 账号打开 PowerShell。确认已连公司网络或 VPN，并拥有 GitLab 项目访问及 `main` 推送权限，以及 Linux ETL Git 仓库读取权限。
 
-用普通 PowerShell 检查 SSH Agent：
-
-```powershell
-Get-Service ssh-agent
-```
-
-如果 OpenSSH Client 或服务缺失，请 IT 安装。如果服务未运行，请由有权限的人在管理员 PowerShell 执行以下命令，然后切回自己的普通 PowerShell 做初始化。
+如果这台电脑已经能连 Linux，先从同一个 PowerShell 测试 Git 能否读取目标仓库：
 
 ```powershell
-Set-Service ssh-agent -StartupType Automatic
-Start-Service ssh-agent
+git ls-remote --heads 'ssh://your-linux-user@etl.example.com/absolute/path/project.git'
 ```
 
-[Microsoft OpenSSH 密钥和 Agent 说明](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)
+命令成功后，在初始化命令末尾加 `-UseExistingSsh`，让脚本沿用 Git 当前使用的 SSH 设置。Windows `ssh-agent` 未运行时，脚本也会自动尝试现有配置。
 
 ## 2. 运行初始化
 
@@ -36,7 +29,7 @@ $repo = "$env:USERPROFILE\work\fpms"
   -RepoPath $repo
 ```
 
-- **Linux SSH**。默认使用自己的 `%USERPROFILE%\.ssh\id_ed25519_etl`，缺少时生成，并提示设置私钥密码及加载到 Windows SSH Agent。已有适用的私钥和对应 `.pub` 时，可传 `-SshKeyPath '私钥文件路径'`。请 ETL 管理员把你的 `.pub` 公钥登记到你自己的 Linux 账号。第一次连接时，按管理员提供的指纹核对主机。若尚未登记而连接失败，登记后用原命令重试。只交公钥文件。
+- **Linux SSH**。用 `-UseExistingSsh` 沿用 Git 现有的 SSH 客户端、配置和认证。若日常用 `ssh -i` 指定某个私钥，可改用 `-SshKeyPath '私钥文件路径'`，由 Windows OpenSSH 直接读取。加密私钥可能在每次连接时提示输入口令。选择托管密钥且 Windows SSH Agent 可用时，脚本会尝试加载密钥。默认密钥路径为 `%USERPROFILE%\.ssh\id_ed25519_etl`。新密钥需请 ETL 管理员登记 `.pub` 公钥。首次连接按管理员提供的指纹核对主机。 [OpenSSH 配置说明](https://man.openbsd.org/ssh_config)
 - **GitLab HTTPS**。Git Credential Manager 将凭据存进 Windows 凭据管理器。GitLab.com 默认提供浏览器登录或个人访问令牌选项；公司自建 GitLab 按 PAT 模式运行，首次按凭据窗口操作。若使用 PAT，请使用自己有 `write_repository` 权限的令牌，只填入 Credential Manager 的认证提示。公司已配置 Git Credential Manager 的浏览器 OAuth 时，可增加 `-GitLabAuth Browser`。令牌过期后再次登录。 [GCM 的 GitLab 支持](https://github.com/git-ecosystem/git-credential-manager/blob/main/docs/gitlab.md) · [GitLab 个人访问令牌](https://docs.gitlab.com/user/profile/personal_access_tokens/)
 - **提交身份**。如果 Git 没有已有的提交姓名或邮箱，脚本会提示输入，并写入这个业务仓库的本地 Git 配置。也可以传 `-GitName`、`-GitEmail`。同事使用各自的身份和凭据。
 

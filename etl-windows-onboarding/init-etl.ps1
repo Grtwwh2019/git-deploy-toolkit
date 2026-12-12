@@ -9,6 +9,7 @@ param(
 
     [string]$RepoPath = (Join-Path $env:USERPROFILE 'work\fpms'),
     [string]$SshKeyPath = (Join-Path $env:USERPROFILE '.ssh\id_ed25519_etl'),
+    [switch]$UseExistingSsh,
     [string]$EtlBranch,
     [string]$GitName,
     [string]$GitEmail,
@@ -58,16 +59,11 @@ if ($EtlSshUrl -notmatch '^ssh://[A-Za-z_][A-Za-z0-9_.-]*@[^\s/@]+/[^\s]+$' -or
 }
 
 $repo = Resolve-SetupPath $RepoPath
-$key = Resolve-SetupPath $SshKeyPath
-$separator = [IO.Path]::DirectorySeparatorChar
-$repoPrefix = $repo.TrimEnd($separator) + $separator
-if ($key.Equals($repo, [StringComparison]::OrdinalIgnoreCase) -or
-    $key.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Keep your SSH key outside the business repository.'
+$keySpecified = $PSBoundParameters.ContainsKey('SshKeyPath')
+if ($UseExistingSsh -and $keySpecified) {
+    throw 'Choose -UseExistingSsh to use the current configuration, or -SshKeyPath to select a key.'
 }
-
-foreach ($name in 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
-    'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'SSH_AUTH_SOCK', 'GIT_SSL_NO_VERIFY') {
+foreach ($name in 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_SSL_NO_VERIFY') {
     if ([Environment]::GetEnvironmentVariable($name)) {
         throw "Open a regular local PowerShell with $name unset before initialization."
     }
@@ -88,18 +84,18 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) { throw 'Install Git for Windows with Git Credential Manager enabled.' }
     $helper = 'manager-core'
 }
-$sshDir = Join-Path $env:WINDIR 'System32/OpenSSH'
-$ssh = Join-Path $sshDir 'ssh.exe'
-$sshAdd = Join-Path $sshDir 'ssh-add.exe'
-$sshKeygen = Join-Path $sshDir 'ssh-keygen.exe'
-foreach ($tool in $ssh, $sshAdd, $sshKeygen) {
-    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
-        throw 'Install the Windows OpenSSH Client optional feature.'
-    }
+$sshOverrides = @('GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'SSH_AUTH_SOCK') |
+    Where-Object { [Environment]::GetEnvironmentVariable($_) }
+if ($keySpecified -and $sshOverrides) {
+    throw 'Existing SSH environment settings can override -SshKeyPath. Use -UseExistingSsh or unset those settings in this shell.'
 }
-$agent = Get-Service -Name ssh-agent -ErrorAction SilentlyContinue
-if (-not $agent -or $agent.Status -ne 'Running') {
-    throw 'Windows OpenSSH Authentication Agent (ssh-agent) is not running. Ask IT to enable/start it (see START-HERE.md), then rerun as your normal Windows user.'
+
+$reuseSsh = [bool]$UseExistingSsh -or [bool]$sshOverrides
+$agentRunning = $false
+if (-not $reuseSsh) {
+    $agent = Get-Service -Name ssh-agent -ErrorAction SilentlyContinue
+    $agentRunning = $null -ne $agent -and $agent.Status -eq 'Running'
+    if (-not $agentRunning -and -not $keySpecified) { $reuseSsh = $true }
 }
 
 if ($EtlBranch) {
@@ -132,31 +128,70 @@ if (Test-Path -LiteralPath $repo) {
     }
 }
 
-if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
-    if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath "$key.pub")) {
-        throw 'The SSH key path or its public-key counterpart already exists. Choose another path or restore the matching pair.'
+$sshInitial = ''
+$sshRoutine = ''
+if ($reuseSsh) {
+    Write-Host 'Using your existing Git SSH configuration. Windows ssh-agent is optional.'
+} else {
+    $key = Resolve-SetupPath $SshKeyPath
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $repoPrefix = $repo.TrimEnd($separator) + $separator
+    if ($key.Equals($repo, [StringComparison]::OrdinalIgnoreCase) -or
+        $key.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Keep your SSH key outside the business repository.'
     }
-    $keyParent = Split-Path -Parent $key
-    if (-not (Test-Path -LiteralPath $keyParent -PathType Container)) {
-        [IO.Directory]::CreateDirectory($keyParent) | Out-Null
+    $sshDir = Join-Path $env:WINDIR 'System32/OpenSSH'
+    $ssh = Join-Path $sshDir 'ssh.exe'
+    $sshAdd = Join-Path $sshDir 'ssh-add.exe'
+    $sshKeygen = Join-Path $sshDir 'ssh-keygen.exe'
+    if (-not (Test-Path -LiteralPath $ssh -PathType Leaf)) {
+        throw 'The selected SSH key requires Windows OpenSSH Client. Install it or use -UseExistingSsh.'
     }
-    Write-Host 'Creating a personal ETL SSH key. Set a passphrase when ssh-keygen prompts.'
-    & $sshKeygen -t ed25519 -f $key -C 'etl-git'
-    if ($LASTEXITCODE -ne 0) { throw 'SSH key generation failed.' }
-}
-if (-not (Test-Path -LiteralPath "$key.pub" -PathType Leaf)) {
-    throw "The public key file is missing. Restore the matching $key.pub or select an existing key pair."
-}
-$keyDetails = & $sshKeygen -E sha256 -l -f "$key.pub"
-if ($LASTEXITCODE -ne 0 -or $keyDetails -notmatch 'SHA256:[A-Za-z0-9+/=]+') {
-    throw 'Cannot read the SSH public key fingerprint.'
-}
-$fingerprint = $Matches[0]
-$loadedKeys = @(& $sshAdd -l -E sha256)
-if ($LASTEXITCODE -ne 0 -or -not ($loadedKeys -match [regex]::Escape($fingerprint))) {
-    Write-Host 'Loading your ETL key into Windows ssh-agent.'
-    & $sshAdd $key
-    if ($LASTEXITCODE -ne 0) { throw 'ssh-add could not load your key. Use your normal Windows account.' }
+    if ($agentRunning -and (Test-Path -LiteralPath $sshAdd -PathType Leaf) -and
+        (Test-Path -LiteralPath $sshKeygen -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
+            if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath "$key.pub")) {
+                throw 'The SSH key path or its public-key counterpart already exists. Choose another path or restore the matching pair.'
+            }
+            $keyParent = Split-Path -Parent $key
+            if (-not (Test-Path -LiteralPath $keyParent -PathType Container)) {
+                [IO.Directory]::CreateDirectory($keyParent) | Out-Null
+            }
+            Write-Host 'Creating a personal ETL SSH key. Set a passphrase when ssh-keygen prompts.'
+            & $sshKeygen -t ed25519 -f $key -C 'etl-git'
+            if ($LASTEXITCODE -ne 0) { throw 'SSH key generation failed.' }
+        }
+        if (-not (Test-Path -LiteralPath "$key.pub" -PathType Leaf)) {
+            throw "The public key file is missing. Restore the matching $key.pub or select an existing key pair."
+        }
+        $keyDetails = & $sshKeygen -E sha256 -l -f "$key.pub"
+        if ($LASTEXITCODE -ne 0 -or $keyDetails -notmatch 'SHA256:[A-Za-z0-9+/=]+') {
+            throw 'Cannot read the SSH public key fingerprint.'
+        }
+        $fingerprint = $Matches[0]
+        $loadedKeys = @(& $sshAdd -l -E sha256)
+        if ($LASTEXITCODE -ne 0 -or -not ($loadedKeys -match [regex]::Escape($fingerprint))) {
+            Write-Host 'Loading your ETL key into Windows ssh-agent.'
+            & $sshAdd $key
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning 'ssh-add could not load the key. OpenSSH will prompt for its passphrase if needed.'
+                $agentRunning = $false
+            }
+        }
+    } else {
+        $agentRunning = $false
+        if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
+            throw 'Without Windows ssh-agent, use -SshKeyPath with an existing private key or use -UseExistingSsh.'
+        }
+    }
+
+    $sshBase = (Quote-ForGitShell $ssh.Replace('\', '/')) +
+        ' -i ' + (Quote-ForGitShell $key.Replace('\', '/')) +
+        ' -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no'
+    $batchMode = if ($agentRunning) { 'yes' } else { 'no' }
+    $sshInitial = "$sshBase -o BatchMode=no -o StrictHostKeyChecking=ask"
+    $sshRoutine = "$sshBase -o BatchMode=$batchMode -o StrictHostKeyChecking=yes"
+    if (-not $agentRunning) { Write-Host 'Using your key directly. OpenSSH may prompt for its passphrase.' }
 }
 
 $gitLabAuthority = $gitLabUri.GetLeftPart([UriPartial]::Authority)
@@ -176,17 +211,10 @@ $config = @(
 $gitLabOptions = @()
 foreach ($entry in $config) { $gitLabOptions += @('-c', $entry) }
 
-$sshBase = (Quote-ForGitShell $ssh.Replace('\', '/')) +
-    ' -i ' + (Quote-ForGitShell $key.Replace('\', '/')) +
-    ' -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no'
-$sshRoutine = "$sshBase -o BatchMode=yes -o StrictHostKeyChecking=yes"
-$sshInitial = "$sshBase -o BatchMode=no -o StrictHostKeyChecking=ask"
-
 if ($cloneNeeded) {
     $cloneArgs = @('clone', '--origin', 'gitlab', '--branch', 'main', '-c', 'etlOnboarding.version=1')
     $cloneArgs += $gitLabOptions
-    $cloneArgs += @('-c', "core.sshCommand=$sshRoutine", '-c', 'ssh.variant=ssh',
-                    '-c', 'remote.pushDefault=gitlab', '--', $GitLabUrl, $repo)
+    $cloneArgs += @('-c', 'remote.pushDefault=gitlab', '--', $GitLabUrl, $repo)
     Write-Host 'Cloning GitLab main. Use your own GitLab account if Credential Manager prompts.'
     Invoke-SetupGit -Step 'Clone GitLab main' -GitArgs ($gitLabOptions + $cloneArgs)
 } else {
@@ -196,7 +224,6 @@ if ($cloneNeeded) {
     }
     Invoke-SetupGit -Step 'Save GitLab auth mode' -GitArgs ($repoArgs + @('config', '--local',
         "credential.$gitLabAuthority.gitLabAuthModes", $authMode))
-    Invoke-SetupGit -Step 'Save ETL SSH key selection' -GitArgs ($repoArgs + @('config', '--local', 'core.sshCommand', $sshRoutine))
 }
 
 if (-not $GitName) {
@@ -224,17 +251,43 @@ if ($remotes -contains 'etl') {
     Invoke-SetupGit -Step 'Add the Linux ETL remote' -GitArgs ($repoArgs + @('remote', 'add', 'etl', $EtlSshUrl))
 }
 
-Write-Host "ETL public key: $key.pub"
-Write-Host 'For first use, ask the ETL administrator to register only the .pub file for your Linux account.'
-Write-Host 'If SSH prompts about a new host key, compare its fingerprint with the one supplied by the administrator.'
-try {
-    Invoke-SetupGit -Step 'Verify SSH access to the ETL repository' -GitArgs (
-        $repoArgs + @('-c', "core.sshCommand=$sshInitial", 'ls-remote', '--heads', '--', 'etl')) | Out-Null
-} catch {
-    throw "ETL SSH check failed. Verify the server fingerprint, register $key.pub, and check your repository read access. Then rerun with the same arguments."
+if ($reuseSsh -and -not $cloneNeeded) {
+    $priorSsh = & $git @repoArgs config --local --get core.sshCommand
+    # Earlier versions saved this Windows OpenSSH command in the repository.
+    $managedCommand = @'
+^'(?:[^']|'\\'')*/System32/OpenSSH/ssh[.]exe' -i '(?:[^']|'\\'')*' -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o BatchMode=(yes|no) -o StrictHostKeyChecking=yes$
+'@
+    if (@($priorSsh).Count -eq 1 -and $priorSsh -match $managedCommand) {
+        Invoke-SetupGit -Step 'Remove the old initializer SSH override' -GitArgs (
+            $repoArgs + @('config', '--local', '--unset-all', 'core.sshCommand'))
+        $priorVariant = & $git @repoArgs config --local --get ssh.variant
+        if ($priorVariant -eq 'ssh') {
+            Invoke-SetupGit -Step 'Restore Git SSH client detection' -GitArgs (
+                $repoArgs + @('config', '--local', '--unset-all', 'ssh.variant'))
+        }
+    }
 }
 
-Invoke-SetupGit -Step 'Fetch Linux ETL branches using SSH without prompts' -GitArgs ($repoArgs + @('fetch', '--', 'etl'))
+Write-Host 'If SSH prompts about a new host key, compare its fingerprint with the one supplied by the administrator.'
+$etlFetchArgs = $repoArgs
+if (-not $reuseSsh) {
+    if (Test-Path -LiteralPath "$key.pub" -PathType Leaf) {
+        Write-Host "ETL public key: $key.pub"
+        Write-Host 'For first use, ask the ETL administrator to register only the .pub file for your Linux account.'
+    }
+    $etlFetchArgs += @('-c', "core.sshCommand=$sshInitial", '-c', 'ssh.variant=ssh')
+}
+try {
+    Invoke-SetupGit -Step 'Fetch Linux ETL branches over SSH' -GitArgs ($etlFetchArgs + @('fetch', '--', 'etl'))
+} catch {
+    throw 'ETL Git fetch over SSH failed. Verify the SSH clone URL and repository read access. If terminal SSH works, try git ls-remote against the same SSH URL from this PowerShell.'
+}
+if (-not $reuseSsh) {
+    Invoke-SetupGit -Step 'Save ETL SSH key selection' -GitArgs (
+        $repoArgs + @('config', '--local', 'core.sshCommand', $sshRoutine))
+    Invoke-SetupGit -Step 'Save Windows OpenSSH client type' -GitArgs (
+        $repoArgs + @('config', '--local', 'ssh.variant', 'ssh'))
+}
 if ($EtlBranch) {
     Invoke-SetupGit -Step 'Find the requested ETL branch' -GitArgs ($repoArgs + @(
         'show-ref', '--verify', '--quiet', "refs/remotes/etl/$EtlBranch"))
