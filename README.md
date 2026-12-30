@@ -180,6 +180,27 @@ bash rollback.sh /srv/my-app
 
 部署成功后若受影响文件又被修改，回滚会拒绝覆盖，需先调查。回滚绑定原目标目录和原清单，不能拿另一个包或目录的备份使用。备份保留供检查，不能在同一发布目录重复部署；请重新解压到新目录。
 
+## 一次性部署
+
+当生产文件已与包的 Base 不一致，且你确认本次要以包里的文件为准时，可以用 [一次性部署包](deploy-once-permissions.zip)。把 ZIP 里的 `deploy-once.sh` 和 `file-attributes.sh` 放到本次部署包的解压目录，与 `manifest.tsv` 同级。
+
+先预演，再核对清单。看到 `BLOCKED` 时，核对路径后，用 `--approve-overwrite '相对路径'` 或 `--approve-delete '相对路径'` 单独批准，再预演。执行时沿用预演的批准和权限参数。
+
+```bash
+root='/srv/my-app'
+bash deploy-once.sh plan "$root"
+bash deploy-once.sh apply "$root" '填入 Plan SHA'
+```
+
+部署会先备份现场原文件，并保留原有的 `current_commit.txt`。需要回滚时，保留原解压目录和 `once-backup/`，先取得 `Rollback SHA` 再执行回滚。
+
+```bash
+bash deploy-once.sh rollback-plan "$root"
+bash deploy-once.sh rollback "$root" '填入 Rollback SHA'
+```
+
+后续若要切回常规部署，先用 [reconcile-once-state.sh](reconcile-once-state.sh) 核对上次的一次性部署记录和新包的 Base。
+
 ## 6. 失败与重建
 
 ### Push 成功、打包失败
